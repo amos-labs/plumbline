@@ -1,0 +1,46 @@
+{
+  "receipt_version": "1.0",
+  "task_id": "test-proof-verifier-hardening",
+  "agent_id": "amos-coding-agent",
+  "intent": "Harden GitHub Actions PR test-proof verifier (actions/test-proof/proof.py) against multi-run per_page=1 blind spots, post-merge failed re-runs, None head_repository, timezone/fractional-second ISO timestamps, negative clock skew, unsafe URLs, and AttributeError crashes",
+  "self_modifying": true,
+  "policy_refs": [
+    ".plumbline/MISSION.md"
+  ],
+  "validation_plan": [
+    {
+      "command": "npm test",
+      "reason": "Full Plumbline TypeScript + 338-test suite",
+      "required": true
+    },
+    {
+      "command": "python3 -m unittest discover -s actions/test-proof -p \"test_*.py\"",
+      "reason": "11 unit tests covering test-proof workflow run selection, timestamp parsing, negative clock skew, URL safety, and AttributeError fallback",
+      "required": true
+    }
+  ],
+  "execution_evidence": [
+    {
+      "command": "npm test",
+      "status": "passed",
+      "exit_code": 0,
+      "summary": "338 tests passed, 0 failed (2.91s)"
+    },
+    {
+      "command": "python3 -m unittest discover -s actions/test-proof -p \"test_*.py\"",
+      "status": "passed",
+      "exit_code": 0,
+      "summary": "Ran 11 tests in 0.002s — OK"
+    }
+  ],
+  "changed_files": [
+    "actions/test-proof/proof.py",
+    "actions/test-proof/test_proof.py"
+  ],
+  "base_sha": "00a434110d3cc716ca5c09839f98e0be95fc0edc",
+  "diff_sha256": "313f38ddf90bf89807e172a8a5d286934f41dd1150d46acdc24e13d0ee13b5d0",
+  "diff_algo": "v1",
+  "result_summary": "Updated actions/test-proof/proof.py to query per_page=20, skip cancelled/in_progress/post-merge runs before checking job conclusion, parse timestamps via datetime.fromisoformat, clamp/reject negative clock-skew durations, validate https:// URLs, catch AttributeError in main(), and added 11 unit tests in actions/test-proof/test_proof.py",
+  "_generated_by": "plumb receipt generate v0.7.4",
+  "_stamped_by": "plumb receipt --write v0.7.4"
+}
