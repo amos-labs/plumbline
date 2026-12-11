@@ -17,6 +17,22 @@ def github(path):
     return json.loads(response.stdout)
 
 
+def timestamp(value):
+    """Parse an ISO-8601 API timestamp, failing closed to None when unusable."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def safe_url(value):
+    """Accept only an https URL without newline or control characters."""
+    return (isinstance(value, str) and value.startswith("https://")
+            and not any(ord(char) < 0x20 or ord(char) == 0x7F for char in value))
+
+
 def passed_pr_run(api, repository, sha, tree, branch, workflow, job_name, test_step):
     matches = [
         pr for pr in api(f"commits/{sha}/pulls")
@@ -27,44 +43,59 @@ def passed_pr_run(api, repository, sha, tree, branch, workflow, job_name, test_s
     if len(matches) != 1:
         return None
     pr = matches[0]
+    merged_at = timestamp(pr["merged_at"])
+    if merged_at is None:
+        return None
     head = pr["head"]["sha"]
-    runs = api(f"actions/workflows/{quote(workflow, safe='')}/runs?event=pull_request&head_sha={head}&per_page=1")["workflow_runs"]
-    if not runs:
-        return None
-    run = runs[0]
-    if (run["status"] != "completed" or run["conclusion"] not in ("success", "failure")
-            or run["event"] != "pull_request" or run["head_sha"] != head
-            or run["head_repository"]["full_name"] != repository):
-        return None
-    listing = api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
-    if listing["total_count"] != len(listing["jobs"]):
-        return None
-    suites = [job for job in listing["jobs"] if job["name"] == job_name]
-    if len(suites) != 1 or suites[0]["conclusion"] != "success":
-        return None
-    job = suites[0]
-    if not job["completed_at"] or job["completed_at"] > pr["merged_at"]:
-        return None
-    tests = [step for step in job["steps"] if step["name"] == test_step]
-    if len(tests) != 1 or tests[0]["conclusion"] != "success":
-        return None
-    pattern = rf"Verified PR {pr['number']} checkout ([0-9a-f]{{40}})"
-    tested = [m[1] for step in job["steps"] if step["conclusion"] == "success"
-              and (m := re.fullmatch(pattern, step["name"]))]
-    if len(tested) != 1:
-        return None
-    commit = api(f"git/commits/{tested[0]}")
-    parents = commit["parents"]
-    if len(parents) != 2 or parents[1]["sha"] != head or commit["tree"]["sha"] != tree:
-        return None
-    def timestamp(value):
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
-    duration = timestamp(tests[0]["completed_at"]) - timestamp(tests[0]["started_at"])
-    return dict(schema="plumbline.test-proof.v1", repository=repository, pr=pr["number"],
-                workflow=run["path"], run_id=run["id"], attempt=run["run_attempt"],
-                job=job_name, job_id=job["id"], url=job["html_url"], test_step=test_step,
-                test_seconds=duration.total_seconds(), head=head, tested_commit=tested[0],
-                tree=tree, merged_commit=sha)
+    runs = api(f"actions/workflows/{quote(workflow, safe='')}/runs?event=pull_request&head_sha={head}&per_page=20")["workflow_runs"]
+    for run in runs:
+        head_repository = run.get("head_repository")
+        if not head_repository or head_repository.get("full_name") != repository:
+            return None
+        if (run.get("status") != "completed" or run.get("conclusion") not in ("success", "failure")
+                or run.get("event") != "pull_request" or run.get("head_sha") != head):
+            continue
+        listing = api(f"actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+        if listing["total_count"] != len(listing["jobs"]):
+            return None
+        suites = [job for job in listing["jobs"] if job["name"] == job_name]
+        if len(suites) != 1:
+            return None
+        job = suites[0]
+        completed = timestamp(job.get("completed_at"))
+        if completed is None:
+            return None
+        if completed > merged_at:
+            continue  # post-merge run on head_sha; ignore it even if its job failed
+        if job["conclusion"] != "success":
+            return None
+        tests = [step for step in job["steps"] if step["name"] == test_step]
+        if len(tests) != 1 or tests[0]["conclusion"] != "success":
+            return None
+        started = timestamp(tests[0].get("started_at"))
+        finished = timestamp(tests[0].get("completed_at"))
+        if started is None or finished is None:
+            return None
+        duration = (finished - started).total_seconds()
+        if duration < 0:
+            return None
+        pattern = rf"Verified PR {pr['number']} checkout ([0-9a-f]{{40}})"
+        tested = [m[1] for step in job["steps"] if step["conclusion"] == "success"
+                  and (m := re.fullmatch(pattern, step["name"]))]
+        if len(tested) != 1:
+            return None
+        commit = api(f"git/commits/{tested[0]}")
+        parents = commit["parents"]
+        if len(parents) != 2 or parents[1]["sha"] != head or commit["tree"]["sha"] != tree:
+            return None
+        if not safe_url(job.get("html_url")):
+            return None
+        return dict(schema="plumbline.test-proof.v1", repository=repository, pr=pr["number"],
+                    workflow=run["path"], run_id=run["id"], attempt=run["run_attempt"],
+                    job=job_name, job_id=job["id"], url=job["html_url"], test_step=test_step,
+                    test_seconds=duration, head=head, tested_commit=tested[0],
+                    tree=tree, merged_commit=sha)
+    return None
 
 
 def main():
@@ -78,7 +109,8 @@ def main():
                 proof = passed_pr_run(github, env["GITHUB_REPOSITORY"], checkout, tree,
                                       env["GITHUB_REF_NAME"], env["PROOF_WORKFLOW"],
                                       env["PROOF_JOB"], env["PROOF_STEP"])
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError,
+                AttributeError) as error:
             print(f"PR test evidence unavailable ({type(error).__name__}).")
     with open(env["GITHUB_OUTPUT"], "a") as output:
         if proof:
